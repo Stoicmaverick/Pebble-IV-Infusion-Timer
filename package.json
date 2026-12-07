@@ -1,0 +1,22 @@
+{
+  "version": "1.0.0",
+  "author": "Stoicmaverick",
+  "company": "",
+  "copyright": "Copyright 2026",
+  "keywords": ["pebble", "timer", "vitals", "nursing", "medical"],
+  "platforms": ["basalt"],
+  "projectType": "native",
+  "sdkVersion": "5",
+  "targetPlatforms": ["basalt"],
+  "uuid": "48b1a472-ba8d-4888-a4df-5d18cc9055e9",
+  "displayName": "IV Infusion Timer",
+  "messageKeys": [],
+  "capabilities": [],
+  "resources": {
+    "media": []
+  },
+  "watchapp": {
+    "watchface": false
+  },
+  "appKeys": []
+}

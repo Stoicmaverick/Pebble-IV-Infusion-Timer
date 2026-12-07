@@ -1,0 +1,13 @@
+# Build artifacts
+build/
+*.pbw
+
+# Python
+__pycache__/
+*.pyc
+.waf*
+.lock-waf*
+
+# Editors
+*.swp
+Helix backup files
