@@ -5,6 +5,10 @@
  * session start, then once per hour (165, 225, 315, ... minutes)
  * until the session is reset.
  *
+ * Layout is derived from the actual screen bounds (200x228 on the
+ * Time 2, 144x168 on aplite) so nothing runs off the edges; the info
+ * and status lines wrap onto up to two lines.
+ *
  * Buttons:
  *   SELECT (short)  IDLE -> start, RUNNING -> pause, PAUSED -> resume
  *                   ALERT -> acknowledge, continue to next check
@@ -12,8 +16,9 @@
  *   DOWN  (long)    Reset entire session
  *   BACK            Exit app
  *
- * While an alert is unacknowledged the watch re-buzzes every 10 s and
- * shows how overdue the check is.
+ * While an alert is unacknowledged the whole screen turns red, the
+ * watch re-buzzes every 10 s, and the display shows how overdue the
+ * check is.
  *
  * If you want the schedule to be GAPS BETWEEN CHECKS of 15/30/45/75/105
  * min (rather than offsets from start), change FIRST_TARGET_MIN below to
@@ -39,7 +44,7 @@ static const int FIRST_TARGET_MIN[NUM_FIRST_TARGETS] = { 15, 30, 45, 75, 105 };
 // ---------------------------------------------------------------------
 
 typedef enum {
-  STATE_IDLE,     // no session running
+  STATE_IDLE,      // no session running
   STATE_RUNNING,   // counting down to next check
   STATE_PAUSED,    // session clock paused
   STATE_ALERT      // check due, waiting for acknowledgement
@@ -105,17 +110,10 @@ static void fmt_elapsed(char *buf, size_t n) {
   }
 }
 
+// Alert tinting is done on the window background so the whole screen
+// (including margins between text layers) changes color.
 static void apply_theme(bool alert) {
-  GColor bg = alert ? GColorRed : GColorBlack;
-  GColor fg = alert ? GColorWhite : GColorWhite;
-  text_layer_set_background_color(s_tl_title, bg);
-  text_layer_set_text_color(s_tl_title, fg);
-  text_layer_set_background_color(s_tl_countdown, bg);
-  text_layer_set_text_color(s_tl_countdown, fg);
-  text_layer_set_background_color(s_tl_info, bg);
-  text_layer_set_text_color(s_tl_info, fg);
-  text_layer_set_background_color(s_tl_status, bg);
-  text_layer_set_text_color(s_tl_status, alert ? fg : GColorLightGray);
+  window_set_background_color(s_window, alert ? GColorRed : GColorBlack);
 }
 
 // ---------------------------------------------------------------------
@@ -251,27 +249,40 @@ static void window_load(Window *window) {
   Layer *root = window_get_root_layer(window);
   GRect bounds = layer_get_bounds(root);
   const int16_t w = bounds.size.w;
+  const int16_t h = bounds.size.h;
 
   window_set_background_color(window, GColorBlack);
 
-  s_tl_title = text_layer_create(GRect(0, 4, w, 26));
-  text_layer_set_font(s_tl_title, fonts_get_system_font(FONT_KEY_GOTHIC_24_BOLD));
+  // --- Title -----------------------------------------------------------
+  s_tl_title = text_layer_create(GRect(0, 2, w, 22));
+  text_layer_set_font(s_tl_title, fonts_get_system_font(FONT_KEY_GOTHIC_18_BOLD));
   text_layer_set_text_alignment(s_tl_title, GTextAlignmentCenter);
+  text_layer_set_background_color(s_tl_title, GColorClear);
+  text_layer_set_text_color(s_tl_title, GColorWhite);
   text_layer_set_text(s_tl_title, "VITALS TIMER");
 
-  s_tl_countdown = text_layer_create(GRect(0, 42, w, 54));
+  // --- Big countdown ----------------------------------------------------
+  s_tl_countdown = text_layer_create(GRect(0, 30, w, 56));
   text_layer_set_font(s_tl_countdown, fonts_get_system_font(FONT_KEY_BITHAM_42_BOLD));
   text_layer_set_text_alignment(s_tl_countdown, GTextAlignmentCenter);
-  text_layer_set_overflow_mode(s_tl_countdown, GTextOverflowModeFill);
+  text_layer_set_background_color(s_tl_countdown, GColorClear);
+  text_layer_set_text_color(s_tl_countdown, GColorWhite);
+  text_layer_set_overflow_mode(s_tl_countdown, GTextOverflowModeTrailingEllipsis);
 
-  s_tl_info = text_layer_create(GRect(0, 102, w, 26));
-  text_layer_set_font(s_tl_info, fonts_get_system_font(FONT_KEY_GOTHIC_24));
+  // --- Info line (wraps, up to 2 lines) ----------------------------------
+  s_tl_info = text_layer_create(GRect(6, 96, w - 12, 44));
+  text_layer_set_font(s_tl_info, fonts_get_system_font(FONT_KEY_GOTHIC_18));
   text_layer_set_text_alignment(s_tl_info, GTextAlignmentCenter);
-  text_layer_set_overflow_mode(s_tl_info, GTextOverflowModeFill);
+  text_layer_set_background_color(s_tl_info, GColorClear);
+  text_layer_set_text_color(s_tl_info, GColorWhite);
+  text_layer_set_overflow_mode(s_tl_info, GTextOverflowModeWordWrap);
 
-  s_tl_status = text_layer_create(GRect(0, 134, w, 32));
-  text_layer_set_font(s_tl_status, fonts_get_system_font(FONT_KEY_GOTHIC_18));
+  // --- Status line (fills remaining space, wraps) ------------------------
+  s_tl_status = text_layer_create(GRect(6, 146, w - 12, h - 149));
+  text_layer_set_font(s_tl_status, fonts_get_system_font(FONT_KEY_GOTHIC_14));
   text_layer_set_text_alignment(s_tl_status, GTextAlignmentCenter);
+  text_layer_set_background_color(s_tl_status, GColorClear);
+  text_layer_set_text_color(s_tl_status, GColorLightGray);
   text_layer_set_overflow_mode(s_tl_status, GTextOverflowModeWordWrap);
 
   layer_add_child(root, text_layer_get_layer(s_tl_title));
