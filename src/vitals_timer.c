@@ -1,20 +1,24 @@
 /*
- * Vitals Timer - "IV Infusion Timer" watchapp for Pebble Time 2 (basalt)
+ * Vitals Timer - watchapp for Pebble Time 2 (basalt)
  *
  * Alerts for a vitals check at 15, 30, 45, 75, and 105 minutes from
  * session start, then once per hour (165, 225, 315, ... minutes)
  * until the session is reset.
  *
- * Layout is derived from the actual screen bounds (200x228 on the
- * Time 2, 144x168 on aplite) so nothing runs off the edges; the info
- * and status lines wrap onto up to two lines.
+ * The session is anchored to the wall clock and persisted, so exiting
+ * the app does not interrupt the schedule. A wakeup is scheduled for
+ * the next due check: the OS relaunches the app at that moment to
+ * fire the alert. (Pebble OS has no true background execution; this
+ * is the standard mechanism, the same one the built-in alarm clock
+ * uses.)
  *
  * Buttons:
  *   SELECT (short)  IDLE -> start, RUNNING -> pause, PAUSED -> resume
  *                   ALERT -> acknowledge, continue to next check
  *   UP    (short)   "Check done early": jump to next scheduled check
  *   DOWN  (long)    Reset entire session
- *   BACK            Exit app
+ *   BACK            Exit app (timer keeps running; watch wakes the
+ *                   app at the next check)
  *
  * While an alert is unacknowledged the whole screen turns red, the
  * watch re-buzzes every 10 s, and the display shows how overdue the
@@ -40,6 +44,16 @@ static const int FIRST_TARGET_MIN[NUM_FIRST_TARGETS] = { 15, 30, 45, 75, 105 };
 #define ALERT_REMINDER_S 10
 
 // ---------------------------------------------------------------------
+// Persistence keys
+// ---------------------------------------------------------------------
+
+#define PKEY_STATE        1
+#define PKEY_START_EPOCH  2
+#define PKEY_PAUSED_ACC   3
+#define PKEY_PAUSE_EPOCH  4
+#define PKEY_CHECK_IDX    5
+
+// ---------------------------------------------------------------------
 // State
 // ---------------------------------------------------------------------
 
@@ -57,17 +71,29 @@ static TextLayer *s_tl_info;
 static TextLayer *s_tl_status;
 
 static SessionState s_state = STATE_IDLE;
-static int  s_elapsed_s   = 0;   // total seconds the session has run
-static int  s_alert_ticks = 0;   // seconds the current alert has been outstanding
-static int  s_check_idx   = 0;   // index of the check we are counting toward
+static int    s_check_idx   = 0;      // index of the check we are counting toward
+static time_t s_start_epoch = 0;      // when the session began (wall clock)
+static int    s_paused_acc = 0;       // total seconds spent paused so far
+static time_t s_pause_epoch = 0;     // when the current pause began
 
 static char s_buf_countdown[16];
 static char s_buf_info[48];
 static char s_buf_status[64];
 
 // ---------------------------------------------------------------------
-// Helpers
+// Clock helpers - the session is measured against the wall clock, so
+// closing the app never interrupts the schedule.
 // ---------------------------------------------------------------------
+
+static int elapsed_now(void) {
+  if (s_state == STATE_IDLE) return 0;
+  time_t now = time(NULL);
+  int el = (int)difftime(now, s_start_epoch) - s_paused_acc;
+  if (s_state == STATE_PAUSED) {
+    el -= (int)difftime(now, s_pause_epoch);
+  }
+  return (el < 0) ? 0 : el;
+}
 
 // Target time (seconds elapsed) of the check we're counting toward.
 static int next_target_s(void) {
@@ -85,10 +111,14 @@ static int next_target_s(void) {
 // or while an earlier alert sat unacknowledged).
 static void advance_check(void) {
   s_check_idx++;
-  while (next_target_s() <= s_elapsed_s) {
+  while (next_target_s() <= elapsed_now()) {
     s_check_idx++;
   }
 }
+
+// ---------------------------------------------------------------------
+// Alerts
+// ---------------------------------------------------------------------
 
 static void vibrate_alert(void) {
   static const uint32_t segments[] = { 350, 200, 350, 200, 700 };
@@ -99,10 +129,69 @@ static void vibrate_alert(void) {
   vibes_enqueue_custom_pattern(pattern);
 }
 
-static void fmt_elapsed(char *buf, size_t n) {
-  int h = s_elapsed_s / 3600;
-  int m = (s_elapsed_s / 60) % 60;
-  int s = s_elapsed_s % 60;
+// ---------------------------------------------------------------------
+// Wakeup scheduling - the OS relaunches the app at the next due check
+// even if it (or the watchface) was closed.
+// ---------------------------------------------------------------------
+
+static void refresh_wakeup(void) {
+  wakeup_cancel_all();
+  if (s_state == STATE_IDLE || s_state == STATE_ALERT) return;
+  int remaining = next_target_s() - elapsed_now();
+  if (remaining <= 0) return;
+  wakeup_service_schedule(time(NULL) + remaining, 0, /* notify_if_missed */ true);
+}
+
+// Called if the app is already running when a wakeup expires; the tick
+// handler will have fired the alert on its own, so nothing to do.
+static void wakeup_handler(WakeupId id, int32_t reason) {
+  (void)id;
+  (void)reason;
+}
+
+// ---------------------------------------------------------------------
+// Persistence
+// ---------------------------------------------------------------------
+
+static void save_session(void) {
+  persist_write_int(PKEY_STATE, (int)s_state);
+  persist_write_int(PKEY_START_EPOCH, (int)s_start_epoch);
+  persist_write_int(PKEY_PAUSED_ACC, s_paused_acc);
+  persist_write_int(PKEY_PAUSE_EPOCH, (int)s_pause_epoch);
+  persist_write_int(PKEY_CHECK_IDX, s_check_idx);
+}
+
+static void load_session(void) {
+  if (!persist_exists(PKEY_STATE)) return;
+  int st = persist_read_int(PKEY_STATE);
+  if (st == (int)STATE_IDLE) return;
+  if (!persist_exists(PKEY_START_EPOCH)) return;
+
+  s_state = (SessionState)st;
+  s_start_epoch = (time_t)persist_read_int(PKEY_START_EPOCH);
+  s_paused_acc = persist_read_int(PKEY_PAUSED_ACC);
+  s_pause_epoch = (time_t)persist_read_int(PKEY_PAUSE_EPOCH);
+  s_check_idx = persist_read_int(PKEY_CHECK_IDX);
+
+  // If the check came due while the app was closed, land directly in
+  // the ALERT state for the first missed check.
+  if ((s_state == STATE_RUNNING) && (elapsed_now() >= next_target_s())) {
+    s_state = STATE_ALERT;
+  }
+}
+
+// ---------------------------------------------------------------------
+// UI
+// ---------------------------------------------------------------------
+
+static void apply_theme(bool alert) {
+  window_set_background_color(s_window, alert ? GColorRed : GColorBlack);
+}
+
+static void fmt_hms(char *buf, size_t n, int seconds) {
+  int h = seconds / 3600;
+  int m = (seconds / 60) % 60;
+  int s = seconds % 60;
   if (h > 0) {
     snprintf(buf, n, "%d:%02d:%02d", h, m, s);
   } else {
@@ -110,38 +199,22 @@ static void fmt_elapsed(char *buf, size_t n) {
   }
 }
 
-// Alert tinting is done on the window background so the whole screen
-// (including margins between text layers) changes color.
-static void apply_theme(bool alert) {
-  window_set_background_color(s_window, alert ? GColorRed : GColorBlack);
-}
-
-// ---------------------------------------------------------------------
-// UI
-// ---------------------------------------------------------------------
-
 static void update_ui(void) {
   apply_theme(s_state == STATE_ALERT);
 
   if (s_state == STATE_ALERT) {
     snprintf(s_buf_countdown, sizeof(s_buf_countdown), "NOW!");
     snprintf(s_buf_info, sizeof(s_buf_info), "VITALS CHECK #%d DUE", s_check_idx + 1);
-    int ov_m = s_alert_ticks / 60;
-    int ov_s = s_alert_ticks % 60;
+    int ov = elapsed_now() - next_target_s();
+    if (ov < 0) ov = 0;
+    char ovb[12];
+    fmt_hms(ovb, sizeof(ovb), ov);
     snprintf(s_buf_status, sizeof(s_buf_status),
-             "OVERDUE %d:%02d - SELECT = DONE", ov_m, ov_s);
+             "OVERDUE %s - SELECT = DONE", ovb);
   } else {
-    int remaining = next_target_s() - s_elapsed_s;
+    int remaining = next_target_s() - elapsed_now();
     if (remaining < 0) remaining = 0;
-    int rem_m = remaining / 60;
-    int rem_s = remaining % 60;
-    if (rem_m >= 60) {
-      snprintf(s_buf_countdown, sizeof(s_buf_countdown),
-               "%d:%02d:%02d", rem_m / 60, rem_m % 60, rem_s);
-    } else {
-      snprintf(s_buf_countdown, sizeof(s_buf_countdown),
-               "%02d:%02d", rem_m, rem_s);
-    }
+    fmt_hms(s_buf_countdown, sizeof(s_buf_countdown), remaining);
 
     snprintf(s_buf_info, sizeof(s_buf_info), "Check #%d due at %d min",
              s_check_idx + 1, next_target_s() / 60);
@@ -150,7 +223,7 @@ static void update_ui(void) {
       snprintf(s_buf_status, sizeof(s_buf_status), "PRESS SELECT TO START");
     } else {
       char eb[12];
-      fmt_elapsed(eb, sizeof(eb));
+      fmt_hms(eb, sizeof(eb), elapsed_now());
       snprintf(s_buf_status, sizeof(s_buf_status), "%s - ELAPSED %s",
                (s_state == STATE_RUNNING) ? "RUNNING" : "PAUSED", eb);
     }
@@ -166,29 +239,21 @@ static void update_ui(void) {
 // ---------------------------------------------------------------------
 
 static void tick_handler(struct tm *tick_time, TimeUnits units_changed) {
-  switch (s_state) {
-    case STATE_RUNNING:
-      s_elapsed_s++;
-      if (s_elapsed_s >= next_target_s()) {
-        // Check is due.
-        s_state = STATE_ALERT;
-        s_alert_ticks = 0;
-        vibrate_alert();
-      }
-      update_ui();
-      break;
+  (void)tick_time;
+  (void)units_changed;
 
-    case STATE_ALERT:
-      s_alert_ticks++;
-      if (s_alert_ticks % ALERT_REMINDER_S == 0) {
-        vibrate_alert();  // keep nagging until acknowledged
-      }
-      update_ui();
-      break;
-
-    default:
-      break;  // IDLE / PAUSED: nothing to do per second
+  if (s_state == STATE_RUNNING) {
+    if (elapsed_now() >= next_target_s()) {
+      s_state = STATE_ALERT;
+      vibrate_alert();
+    }
+  } else if (s_state == STATE_ALERT) {
+    int ov = elapsed_now() - next_target_s();
+    if (ov > 0 && (ov % ALERT_REMINDER_S) == 0) {
+      vibrate_alert();  // keep nagging until acknowledged
+    }
   }
+  update_ui();
 }
 
 // ---------------------------------------------------------------------
@@ -196,14 +261,21 @@ static void tick_handler(struct tm *tick_time, TimeUnits units_changed) {
 // ---------------------------------------------------------------------
 
 static void select_click_handler(ClickRecognizerRef recognizer, void *context) {
+  time_t now = time(NULL);
   switch (s_state) {
     case STATE_IDLE:
+      s_start_epoch = now;
+      s_paused_acc = 0;
+      s_pause_epoch = 0;
+      s_check_idx = 0;
       s_state = STATE_RUNNING;
       break;
     case STATE_RUNNING:
+      s_pause_epoch = now;
       s_state = STATE_PAUSED;
       break;
     case STATE_PAUSED:
+      s_paused_acc += (int)difftime(now, s_pause_epoch);
       s_state = STATE_RUNNING;
       break;
     case STATE_ALERT:
@@ -212,6 +284,8 @@ static void select_click_handler(ClickRecognizerRef recognizer, void *context) {
       s_state = STATE_RUNNING;
       break;
   }
+  save_session();
+  refresh_wakeup();
   update_ui();
 }
 
@@ -222,6 +296,8 @@ static void up_click_handler(ClickRecognizerRef recognizer, void *context) {
     vibes_cancel();
   }
   advance_check();
+  save_session();
+  refresh_wakeup();
   update_ui();
 }
 
@@ -229,9 +305,12 @@ static void down_long_click_handler(ClickRecognizerRef recognizer, void *context
   // Full reset of the session.
   vibes_short_pulse();
   s_state = STATE_IDLE;
-  s_elapsed_s = 0;
-  s_alert_ticks = 0;
+  s_start_epoch = 0;
+  s_paused_acc = 0;
+  s_pause_epoch = 0;
   s_check_idx = 0;
+  wakeup_cancel_all();
+  save_session();
   update_ui();
 }
 
@@ -296,6 +375,7 @@ static void window_load(Window *window) {
 }
 
 static void window_unload(Window *window) {
+  save_session();
   text_layer_destroy(s_tl_title);
   text_layer_destroy(s_tl_countdown);
   text_layer_destroy(s_tl_info);
@@ -309,11 +389,26 @@ static void init(void) {
     .unload = window_unload,
   });
   window_stack_push(s_window, true);
+
+  wakeup_set_handler(wakeup_handler);
+
+  load_session();
+
+  // Buzz immediately if we were relaunched with a check already due
+  // (scheduled wakeup, or notify-if-missed after the watch was off).
+  if (s_state == STATE_ALERT) {
+    vibrate_alert();
+  }
+
+  refresh_wakeup();
+  update_ui();
+
   tick_timer_service_subscribe(SECOND_UNIT, tick_handler);
 }
 
 static void deinit(void) {
   tick_timer_service_unsubscribe();
+  save_session();
   window_destroy(s_window);
 }
 

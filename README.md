@@ -4,6 +4,8 @@ A vitals-check timer watchapp for the **Pebble Time 2** (basalt platform), writt
 
 Written by a registered nurse to time vitals checks on infusion patients: the watch vibrates when the next check is due, so you keep hands free and eyes on the ward.
 
+The app displays as **"Vitals Timer"** on the watch and in the phone's app list.
+
 ## Alert schedule
 
 Starting a session arms alerts at these offsets from session start:
@@ -19,6 +21,18 @@ Starting a session arms alerts at these offsets from session start:
 
 The session continues hourly until reset. If you'd rather have *gaps between checks* of 15/30/45/75/105 min, change `FIRST_TARGET_MIN` in `src/vitals_timer.c` to the cumulative values `{ 15, 45, 90, 165, 270 }`.
 
+## Background operation
+
+Pebble OS has no true background execution - watchapps are terminated when you exit them. This app achieves uninterrupted timing the same way the built-in alarm clock does:
+
+- The session is **anchored to the wall clock**, not an incremented counter, so closing the app never interrupts or drifts the schedule.
+- Session state is **persisted** on every button action and at exit, and restored on relaunch.
+- A **wakeup** is scheduled for the next due check. The OS relaunches the app at that moment even if you've returned to your watchface, and the alert fires immediately.
+- If a check came due while the watch was off, the app lands directly in the (overdue) ALERT state on relaunch and buzzes.
+- A paused session stays paused while the app is closed: pause time does not count against the schedule.
+
+Because the session survives exit, **pressing BACK does not cancel the timer** - it just leaves the app. Hold DOWN for a full reset.
+
 ## Controls
 
 | Button | Action |
@@ -26,7 +40,7 @@ The session continues hourly until reset. If you'd rather have *gaps between che
 | SELECT (short) | Start / pause / resume; during an alert, acknowledges and continues to next check |
 | UP (short) | "Check done early" - jump ahead to the next scheduled check |
 | DOWN (hold) | Full session reset |
-| BACK | Exit the app |
+| BACK | Leave the app (session keeps running) |
 
 While an alert is outstanding the screen turns red, shows how overdue the check is, and the watch re-buzzes every 10 seconds until acknowledged - deliberately naggy, because a missed vitals check is clinically worse than an annoying watch.
 
@@ -45,7 +59,7 @@ pebble sdk install latest
 pebble build
 ```
 
-This produces `build/IV_Infusion_Timer.pbw` (or similarly named) in the project directory.
+This produces the `.pbw` package in the project's `build/` directory.
 
 ## Install
 
@@ -68,7 +82,7 @@ or copy the built `.pbw` to your phone and open it with the Pebble app, which si
 
 ## Compatibility
 
-Targets `basalt` (Pebble Time / Time 2 rectangular hardware). The code uses no color-specific APIs except the red alert background, which safely degrades to inverted text on `aplite` if you add that platform to `package.json`.
+Targets `basalt` (Pebble Time / Time 2 rectangular hardware). The wakeup-service API used for background alerts is available on all SDK 3+ platforms (aplite, basalt, chalk, dinky, emery), so adding other platforms to `package.json` should work; the red alert background simply degrades to a 1-bit inverted display on aplite.
 
 ## License
 
